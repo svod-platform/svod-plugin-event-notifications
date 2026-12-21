@@ -574,11 +574,14 @@ mod tests {
         platform.provide(storage.clone());
         platform.provide(Arc::new(svod_plugin_rbac::role_model()));
         svod_plugin_auth::pg::provide(&storage, &mut platform);
+        let bus = svod_plugin_eventbus::EventBusPlugin::with_channel("test:events");
+        platform.provide(Arc::new(svod_kernel::plugin::StaticPermissions::new([(
+            bus.manifest().id,
+            bus.permissions(),
+        )])?));
         rbac.provide_ports(&mut platform).await?;
         notifications.provide_ports(&mut platform).await?;
-        svod_plugin_eventbus::EventBusPlugin::with_channel("test:events")
-            .provide_ports(&mut platform)
-            .await?;
+        bus.provide_ports(&mut platform).await?;
         let state = Arc::new(platform);
         svod_kernel::events::SystemTopic {
             source: "svod.catalog",
