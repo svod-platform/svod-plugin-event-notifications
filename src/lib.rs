@@ -16,7 +16,7 @@ use svod_kernel::{
     datetime::now_str,
     domain::access::{AuthUser, Role},
     error::{ApiResult, AppError},
-    events::{EventBus, EventModule, EventTarget, Publication},
+    events::{Event, EventBus, EventModule, EventOrigin, EventTarget, Publication},
     migrations::Migration,
     platform::Port,
     plugin::{Plugin, PluginDep, PluginManifest},
@@ -34,9 +34,10 @@ const MAX_POINTER_BYTES: usize = 256;
 const MAX_POINTER_SEGMENTS: usize = 16;
 const MAX_EQUALS_BYTES: usize = 2048;
 
-const MIGRATIONS: &[Migration] = &[Migration::new(
-    "0001_rules",
-    "CREATE TABLE asoc_event_notification_rules (
+const MIGRATIONS: &[Migration] = &[
+    Migration::new(
+        "0001_rules",
+        "CREATE TABLE asoc_event_notification_rules (
         id uuid PRIMARY KEY,
         owner_uid text NOT NULL,
         source text NOT NULL,
@@ -49,10 +50,17 @@ const MIGRATIONS: &[Migration] = &[Migration::new(
         ON asoc_event_notification_rules (owner_uid, id);
     CREATE INDEX asoc_event_notification_rules_event_idx
         ON asoc_event_notification_rules (source, instance, topic, version);",
-)];
+    ),
+    Migration::new(
+        "0002_svod_names",
+        "ALTER TABLE asoc_event_notification_rules RENAME TO svod_event_notification_rules;
+         ALTER INDEX asoc_event_notification_rules_owner_idx RENAME TO svod_event_notification_rules_owner_idx;
+         ALTER INDEX asoc_event_notification_rules_event_idx RENAME TO svod_event_notification_rules_event_idx;",
+    ),
+];
 
 diesel::table! {
-    asoc_event_notification_rules (id) {
+    svod_event_notification_rules (id) {
         id -> Uuid,
         owner_uid -> Text,
         source -> Text,
@@ -62,7 +70,7 @@ diesel::table! {
         condition -> Nullable<Text>,
     }
 }
-use asoc_event_notification_rules as rules;
+use svod_event_notification_rules as rules;
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +128,13 @@ struct NewRule {
 #[derive(Serialize, ToSchema)]
 struct Rule {
     id: Uuid,
-    #[serde(flatten)]
-    subscription: NewRule,
+    source: String,
+    #[schema(required = true)]
+    instance: Option<Uuid>,
+    topic: String,
+    version: u32,
+    #[schema(required = true)]
+    condition: Option<Condition>,
 }
 
 #[derive(Queryable, Selectable)]
@@ -156,13 +169,11 @@ impl RuleRow {
         let condition = self.condition()?;
         Ok(Rule {
             id: self.id,
-            subscription: NewRule {
-                source: self.source,
-                instance: self.instance,
-                topic: self.topic,
-                version: self.version.try_into().map_err(internal)?,
-                condition,
-            },
+            source: self.source,
+            instance: self.instance,
+            topic: self.topic,
+            version: self.version.try_into().map_err(internal)?,
+            condition,
         })
     }
 }
@@ -229,8 +240,15 @@ async fn list_rules(
     post, path = "/api/v1/event-notifications/rules", tag = "event-notifications",
     description = "Subscribe to one publisher instance, topic and version. Requires events.subscribe on the source.",
     request_body = NewRule,
-    responses((status = 201, body = Rule), (status = 400), (status = 401), (status = 403),
-              (status = 413), (status = 415), (status = 422))
+    responses(
+        (status = 201, body = Rule),
+        (status = 400, description = "Malformed JSON or invalid subscription",
+            content((String = "text/plain"), (svod_kernel::error::ErrorBody = "application/json"))),
+        (status = 401), (status = 403),
+        (status = 413, body = String, content_type = "text/plain"),
+        (status = 415, body = String, content_type = "text/plain"),
+        (status = 422, body = String, content_type = "text/plain")
+    )
 )]
 async fn create_rule(
     State(state): State<AppState>,
@@ -258,7 +276,7 @@ async fn create_rule(
             && d.instance == subscription.instance
     }) {
         return Err(AppError::BadRequest(
-            "Источник не публикует указанное событие этой версии".into(),
+            "Source does not publish the specified event for this version".into(),
         ));
     }
     let condition = subscription
@@ -284,14 +302,28 @@ async fn create_rule(
         .execute(&mut conn)
         .await
         .map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(Rule { id, subscription })))
+    Ok((
+        StatusCode::CREATED,
+        Json(Rule {
+            id,
+            source: subscription.source,
+            instance: subscription.instance,
+            topic: subscription.topic,
+            version: subscription.version,
+            condition: subscription.condition,
+        }),
+    ))
 }
 
 #[utoipa::path(
     delete, path = "/api/v1/event-notifications/rules/{id}", tag = "event-notifications",
     description = "Delete your rule. An absent rule or one owned by another user is left unchanged.",
     params(("id" = Uuid, Path)),
-    responses((status = 204), (status = 400), (status = 401))
+    responses(
+        (status = 204),
+        (status = 400, description = "Invalid rule UUID", body = String, content_type = "text/plain"),
+        (status = 401)
+    )
 )]
 async fn delete_rule(
     State(state): State<AppState>,
@@ -460,26 +492,50 @@ impl EventModule for EventNotifications {
         {
             return Ok(());
         }
-        state
+        let code = "event-notification";
+        let message = format!(
+            "Event {} from {} (v{})",
+            event.topic, event.source, event.version
+        );
+        let occurred_at = now_str();
+        let inserted = state
             .require::<dyn NotificationRepo>()
             .insert_once(
                 id,
-                &user.uid,
+                user.uid(),
                 Notification {
                     id: Uuid::new_v4(),
-                    recipient: user.sub,
-                    code: "event-notification".into(),
+                    recipient: user.sub.clone(),
+                    code: code.into(),
                     object_id: Uuid::nil(),
-                    message: format!(
-                        "Событие {} от {} (v{})",
-                        event.topic, event.source, event.version
-                    ),
-                    occurred_at: now_str(),
+                    message: message.clone(),
+                    occurred_at: occurred_at.clone(),
                     read: false,
                     anchor: None,
                 },
             )
             .await?;
+        if inserted {
+            let mut live = Event::broadcast(
+                "notification",
+                Uuid::nil(),
+                code.into(),
+                message,
+                String::new(),
+                occurred_at,
+            );
+            live.origin = Some(EventOrigin {
+                source: event.source.clone(),
+                instance: event.instance,
+                topic: event.topic.clone(),
+                version: event.version,
+                recipient_uid: Some(user.uid),
+                recipient_group: None,
+            });
+            live.audience_users = vec![user.sub];
+            svod_plugin_notifications::record::deliver(state, &live, &live.audience_users).await;
+            state.require::<dyn EventBus>().publish(live);
+        }
         Ok(())
     }
 }
@@ -523,7 +579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ASOC_TEST_DATABASE_URL (isolated temporary tables)"]
+    #[ignore = "requires SVOD_TEST_DATABASE_URL (isolated temporary tables) and no REDIS_URL"]
     async fn private_rules_use_live_accounts_and_scopes_and_deduplicate() -> anyhow::Result<()> {
         use diesel::sql_types::{Text, Uuid as SqlUuid};
         use diesel_async::{
@@ -535,8 +591,12 @@ mod tests {
         use svod_plugin_notifications::NotificationsPlugin;
         use svod_plugin_rbac::RbacPlugin;
 
+        anyhow::ensure!(
+            svod_kernel::config::str_var("REDIS_URL").is_none(),
+            "Unset REDIS_URL to test the in-process broadcast"
+        );
         let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(std::env::var(
-            "ASOC_TEST_DATABASE_URL",
+            "SVOD_TEST_DATABASE_URL",
         )?);
         let pool = PgPool::builder(manager).max_size(1).build()?;
         let notifications = NotificationsPlugin::core();
@@ -583,6 +643,7 @@ mod tests {
         notifications.provide_ports(&mut platform).await?;
         bus.provide_ports(&mut platform).await?;
         let state = Arc::new(platform);
+        let mut live = state.require::<dyn EventBus>().subscribe();
         svod_kernel::events::SystemTopic {
             source: "svod.catalog",
             topic: "object.created",
@@ -630,9 +691,9 @@ mod tests {
         ));
         {
             let mut conn = pool.get().await?;
-            conn.batch_execute("INSERT INTO asoc_rbac_roles VALUES ('subscriber');
-                INSERT INTO asoc_rbac_permissions VALUES ('subscriber', 'events.subscribe', 'svod.catalog');").await?;
-            diesel::sql_query("INSERT INTO asoc_rbac_user_roles VALUES ($1, 'subscriber')")
+            conn.batch_execute("INSERT INTO svod_rbac_roles VALUES ('subscriber');
+                INSERT INTO svod_rbac_permissions VALUES ('subscriber', 'events.subscribe', 'svod.catalog');").await?;
+            diesel::sql_query("INSERT INTO svod_rbac_user_roles VALUES ($1, 'subscriber')")
                 .bind::<Text, _>(member.uid())
                 .execute(&mut conn)
                 .await?;
@@ -658,6 +719,13 @@ mod tests {
         )
         .await?;
 
+        {
+            let mut conn = pool.get().await?;
+            conn.batch_execute(
+                "UPDATE local_users SET username = 'renamed-member' WHERE username = 'member';",
+            )
+            .await?;
+        }
         let module = EventNotifications;
         let mut event = Publication {
             source: "svod.catalog".into(),
@@ -665,7 +733,7 @@ mod tests {
             topic: "object.created".into(),
             version: 1,
             payload: json!({"status": "private-value", "message": "untrusted-text"}),
-            key: None,
+            key: Some("private-key".into()),
             depth: 0,
         };
         assert!(module.targets(&state, &event).await?.is_empty());
@@ -686,13 +754,61 @@ mod tests {
             module.deliver(&state, publication, &event, target).await?;
         }
         let repo = state.require::<dyn NotificationRepo>();
-        for user in [&admin, &member] {
-            let rows = repo.list_notifications_for(user.uid(), &user.sub).await?;
-            assert_eq!(rows.len(), 1);
-            assert!(rows.iter().all(|n| n.message
-                == "Событие object.created от svod.catalog (v1)"
-                && n.object_id.is_nil()
-                && n.anchor.is_none()));
+        let recipients = [(&admin, "admin"), (&member, "renamed-member")];
+        let mut broadcasts = [live.try_recv()?, live.try_recv()?];
+        broadcasts.sort_unstable_by(|a, b| a.audience_users.cmp(&b.audience_users));
+        for ((user, login), notice) in recipients.into_iter().zip(broadcasts) {
+            let rows = repo.list_notifications_for(user.uid(), login).await?;
+            let [row] = rows.as_slice() else {
+                anyhow::bail!(
+                    "Expected one stored notification for {login}, got {}",
+                    rows.len()
+                );
+            };
+            assert_eq!(row.recipient, login);
+            assert_eq!(row.code, "event-notification");
+            assert_eq!(row.message, "Event object.created from svod.catalog (v1)");
+            assert!(row.object_id.is_nil());
+            assert!(row.anchor.is_none());
+
+            assert_eq!(notice.kind, "notification");
+            assert_eq!(notice.code, row.code);
+            assert_eq!(notice.message, row.message);
+            assert_eq!(notice.occurred_at, row.occurred_at);
+            assert!(notice.object_id.is_nil());
+            assert!(notice.version_id.is_none());
+            assert!(notice.anchor.is_none());
+            assert!(notice.actor.is_empty());
+            assert!(notice.audience_roles.is_empty());
+            assert_eq!(notice.audience_users, [login.to_owned()]);
+            let origin = notice
+                .origin
+                .ok_or_else(|| anyhow::anyhow!("Missing event origin"))?;
+            assert_eq!(origin.source, event.source);
+            assert_eq!(origin.instance, event.instance);
+            assert_eq!(origin.topic, event.topic);
+            assert_eq!(origin.version, event.version);
+            assert_eq!(origin.recipient_uid.as_deref(), Some(user.uid()));
+
+            repo.clear_notifications_for(user.uid(), login).await?;
+        }
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        for target in &targets {
+            module.deliver(&state, publication, &event, target).await?;
+        }
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        for (user, login) in recipients {
+            assert!(
+                repo.list_notifications_for(user.uid(), login)
+                    .await?
+                    .is_empty()
+            );
         }
 
         // These targets were queued before deletion and RBAC revocation.
@@ -705,7 +821,7 @@ mod tests {
         {
             let mut conn = pool.get().await?;
             conn.batch_execute(
-                "DELETE FROM asoc_rbac_permissions;
+                "DELETE FROM svod_rbac_permissions;
                 UPDATE local_users SET role = 'member' WHERE username = 'admin';",
             )
             .await?;
@@ -714,12 +830,15 @@ mod tests {
         for target in &targets {
             module.deliver(&state, publication, &event, target).await?;
         }
-        for user in [&admin, &member] {
-            assert_eq!(
-                repo.list_notifications_for(user.uid(), &user.sub)
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        for (user, login) in recipients {
+            assert!(
+                repo.list_notifications_for(user.uid(), login)
                     .await?
-                    .len(),
-                1
+                    .is_empty()
             );
         }
         Ok(())

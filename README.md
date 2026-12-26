@@ -1,18 +1,18 @@
 # svod-plugin-event-notifications
 
-Модуль сохраняет персональные правила подписки и доставляет уведомления в ящик пользователя. Тело события не попадает в текст уведомления или SSE. Хост с динамическими плагинами не обязателен: можно подписаться на события статических модулей.
+The module stores personal subscription rules and delivers notifications to the user's inbox. Event bodies are not included in notification text or SSE. A host with dynamic plugins is not required: you can subscribe to events from static modules.
 
-## Подключение
+## Setup
 
-Рядом нужны `svod-kernel`, `svod-plugin-auth`, `svod-plugin-rbac`, `svod-plugin-notifications`, для тестов также `svod-plugin-eventbus`. Добавьте в продукт `svod-plugin-jobs-pg` и `svod-plugin-eventbus`. Используйте одну копию ядра 0.4 с `EventRouter`. Разверните PostgreSQL, зарегистрируйте `JobsPgPlugin`, `EventBusPlugin::with_channel("product:events")`, `AuthPlugin::core()` со способами входа, `RbacPlugin::core()` и `NotificationsPlugin::core()`. Затем добавьте `Box::new(svod_plugin_event_notifications::EventNotifications)`.
+You need `svod-kernel`, `svod-plugin-auth`, `svod-plugin-rbac`, and `svod-plugin-notifications`; tests also require `svod-plugin-eventbus`. Add `svod-plugin-jobs-pg` and `svod-plugin-eventbus` to the application. Use a single copy of kernel 0.4 with `EventRouter`. Deploy PostgreSQL and register `JobsPgPlugin`, `EventBusPlugin::with_channel("product:events")`, `AuthPlugin::core()` with login methods, `RbacPlugin::core()`, and `NotificationsPlugin::core()`. Then add `Box::new(svod_plugin_event_notifications::EventNotifications)`.
 
-Сохранены ID `event-notifications`, имя таблицы `asoc_event_notification_rules` и миграция. При переносе из ASOC замените локальный модуль этим крейтом. Не регистрируйте оба сразу.
+The `event-notifications` plugin ID, database table and migration stay the same. Replace the previous local implementation with this crate. Do not register both.
 
-## Проверка
+## Verification
 
-1. Выдайте пользователю `events.subscribe` на источник. Во время доставки получатель по-прежнему должен иметь это право и активную учётную запись.
-2. Создайте правило через `POST /api/v1/event-notifications/rules` с JSON `{"source":"svod.auth","topic":"user.created","version":1}`. На изменяющие запросы с сессией передавайте `X-CSRF-Token` из cookie `svod_csrf`.
-3. Для динамического источника добавьте `instance` с UUID установки. Для отбора по значению добавьте `"condition":{"pointer":"/uid","equals":"user-1"}`. Новый экземпляр с тем же именем не наследует подписку.
-4. Опубликуйте подходящее событие и прочитайте `GET /api/v1/notifications`. Повторная доставка и пересекающиеся правила не должны давать дубликат одному UID. `GET /api/v1/event-notifications/rules` перечисляет свои правила, `DELETE /api/v1/event-notifications/rules/{id}` удаляет правило.
+1. Grant the user `events.subscribe` on the source. At delivery time, the recipient must still have this permission and an active account.
+2. Create a rule with `POST /api/v1/event-notifications/rules` and JSON `{"source":"svod.auth","topic":"user.created","version":1}`. For session-based modifying requests, send `X-CSRF-Token` from the `svod_csrf` cookie.
+3. For a dynamic source, add `instance` with the installation UUID. To filter by value, add `"condition":{"pointer":"/uid","equals":"user-1"}`. A new instance with the same name does not inherit the subscription.
+4. Publish a matching event and read `GET /api/v1/notifications`. Redelivery and overlapping rules must not produce duplicates for one UID. `GET /api/v1/event-notifications/rules` lists the user's rules; `DELETE /api/v1/event-notifications/rules/{id}` deletes a rule.
 
-Тесты: `cargo test --locked`. С отдельной тестовой PostgreSQL задайте `ASOC_TEST_DATABASE_URL` и запустите `cargo test --locked -- --include-ignored`.
+Tests: `cargo test --locked`. With a separate test PostgreSQL, set `SVOD_TEST_DATABASE_URL` and run `cargo test --locked -- --include-ignored`.
