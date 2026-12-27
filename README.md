@@ -16,3 +16,9 @@ The `event-notifications` plugin ID, database table and migration stay the same.
 4. Publish a matching event and read `GET /api/v1/notifications`. Redelivery and overlapping rules must not produce duplicates for one UID. `GET /api/v1/event-notifications/rules` lists the user's rules; `DELETE /api/v1/event-notifications/rules/{id}` deletes a rule.
 
 Tests: `cargo test --locked`. With a separate test PostgreSQL, set `SVOD_TEST_DATABASE_URL` and run `cargo test --locked -- --include-ignored`.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
