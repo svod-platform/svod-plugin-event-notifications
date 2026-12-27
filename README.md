@@ -1,21 +1,51 @@
-# svod-plugin-event-notifications
+# SVOD Event Notifications
 
-The module stores personal subscription rules and delivers notifications to the user's inbox. Event bodies are not included in notification text or SSE. A host with dynamic plugins is not required: you can subscribe to events from static modules.
+Let users subscribe to specific versioned events from static modules or dynamic plugin installations and receive matching notifications in their personal SVOD inbox. Subscription conditions can compare a JSON value within the event, without exposing the underlying event body in notification text or SSE.
 
-## Setup
+Built on [SVOD](https://github.com/svod-platform), the plugin works even without a dynamic plugin host.
 
-You need `svod-kernel`, `svod-plugin-auth`, `svod-plugin-rbac`, and `svod-plugin-notifications`; tests also require `svod-plugin-eventbus`. Add `svod-plugin-jobs-pg` and `svod-plugin-eventbus` to the application. Use a single copy of kernel 0.4 with `EventRouter`. Deploy PostgreSQL and register `JobsPgPlugin`, `EventBusPlugin::with_channel("product:events")`, `AuthPlugin::core()` with login methods, `RbacPlugin::core()`, and `NotificationsPlugin::core()`. Then add `Box::new(svod_plugin_event_notifications::EventNotifications)`.
+## Features
 
-The `event-notifications` plugin ID, database table and migration stay the same. Replace the previous local implementation with this crate. Do not register both.
+- Persistent, per-UID subscriptions to an exact source, instance, topic and version.
+- Optional JSON Pointer equality conditions.
+- Authorization at rule creation and again at delivery time.
+- Deduplication across overlapping rules and retries using the publication ID and recipient UID.
+- Delivery to the [Notifications](https://github.com/svod-platform/svod-plugin-notifications) plugin, with its configured channels and authenticated live updates.
 
-## Verification
+## Getting started
 
-1. Grant the user `events.subscribe` on the source. At delivery time, the recipient must still have this permission and an active account.
-2. Create a rule with `POST /api/v1/event-notifications/rules` and JSON `{"source":"svod.auth","topic":"user.created","version":1}`. For session-based modifying requests, send `X-CSRF-Token` from the `svod_csrf` cookie.
-3. For a dynamic source, add `instance` with the installation UUID. To filter by value, add `"condition":{"pointer":"/uid","equals":"user-1"}`. A new instance with the same name does not inherit the subscription.
-4. Publish a matching event and read `GET /api/v1/notifications`. Redelivery and overlapping rules must not produce duplicates for one UID. `GET /api/v1/event-notifications/rules` lists the user's rules; `DELETE /api/v1/event-notifications/rules/{id}` deletes a rule.
+Use PostgreSQL and a product that has initialized the Jobs PG, Event Bus, Settings, Authentication, RBAC and Notifications modules. Include this crate in the product and add the following to its plugin registry:
 
-Tests: `cargo test --locked`. With a separate test PostgreSQL, set `SVOD_TEST_DATABASE_URL` and run `cargo test --locked -- --include-ignored`.
+```rust
+registry.register(Box::new(svod_plugin_event_notifications::EventNotifications));
+```
+
+The plugin ID is `event-notifications`, compatible with kernel 0.4; it declares dependencies on Event Bus 0.4, Notifications 0.4 and RBAC 0.1. Authentication supplies the user and session ports.
+
+To build and test from source, install current stable Rust and the PostgreSQL development library (`libpq-dev` on Debian/Ubuntu). Clone these repositories at compatible revisions into sibling directories:
+
+```sh
+mkdir svod && cd svod
+for repo in svod-kernel svod-tracing svod-plugin-auth svod-plugin-rbac svod-plugin-notifications svod-plugin-cache-redis svod-plugin-eventbus svod-plugin-event-notifications; do
+  git clone "https://github.com/svod-platform/${repo}.git"
+done
+cd svod-plugin-event-notifications
+cargo test --locked
+```
+
+## API overview
+
+Under the standard SVOD host base path:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/v1/event-notifications/rules` | List the signed-in user's rules. |
+| POST | `/api/v1/event-notifications/rules` | Subscribe to a registered event contract. |
+| DELETE | `/api/v1/event-notifications/rules/{id}` | Delete the signed-in user's rule. |
+
+See the [integration guide](docs/guide.md) for a working request body, setup requirements, rule conditions, delivery lifecycle and tests.
+
+See the [SVOD workspace setup and dependency map](https://github.com/svod-platform/.github/blob/main/docs/workspace.md) for the full source checkout.
 
 ## License
 
